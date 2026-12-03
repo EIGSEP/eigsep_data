@@ -208,3 +208,74 @@ def test_default_masks_exclude_release_bits():
     )
     np.testing.assert_array_equal(result.mask, [[1, 1, 1, 0]])
     np.testing.assert_array_equal(result.rfi_mask, [[1, 0, 1, 0]])
+
+
+def test_identified_line_is_channel_453_on_sky_rows():
+    from eigsep_data.flag_union import add_identified_line
+
+    freqs = np.arange(441, 467) * 250 / 1024
+    flags = np.zeros((3, freqs.size), np.uint16)
+    flags[1] = 1  # a non-sky row
+    out = add_identified_line(flags, freqs)
+    on = np.argwhere(out & (1 << 11))
+    np.testing.assert_array_equal(on, [[0, 453 - 441], [2, 453 - 441]])
+    np.testing.assert_array_equal(out & ~np.uint16(1 << 11), flags)
+
+
+def _record(rule, key="4"):
+    air = {"input_key": key, "resolved_inputs": {"air_resolution_rule": rule}}
+    return {"antennas": {"box-air": air}}
+
+
+def test_identified_line_inputs_follow_the_phase_c_rule():
+    from eigsep_data.flag_union import identified_line_inputs
+
+    assert identified_line_inputs(_record("phase-c")) == ("4", "5")
+    assert identified_line_inputs(_record("phase-b")) == ()
+    assert identified_line_inputs({"antennas": {}}) == ()
+
+
+def test_line_release_adds_bit_11_and_keeps_the_rest(tmp_path):
+    import h5py
+
+    from eigsep_data.flag_union import add_line_release, check_line_release
+
+    base, out = tmp_path / "v4", tmp_path / "v5"
+    base.mkdir()
+    freqs = np.arange(450, 456) * 250 / 1024
+    flags = np.zeros((4, freqs.size), np.uint16)
+    flags[1] = 1
+    flags[0, 2] = 1 << 2
+    names = {"C": "corr_20260717_000000Z.h5", "B": "corr_20260714_000000Z.h5"}
+    for day, name in (("20260717", names["C"]), ("20260714", names["B"])):
+        with h5py.File(base / f"flags_{day}.h5", "w") as h:
+            h["freqs_mhz"] = freqs
+            for k in ("0", "4"):
+                h.create_dataset(f"mask/{name}/{k}", data=flags)
+    files = {names["C"]: _record("phase-c"), names["B"]: _record("phase-b")}
+    (base / "manifest.json").write_text(
+        json.dumps({"version": "v4", "files": files})
+    )
+    (base / "flag_bits.json").write_text(
+        json.dumps({"version": "v4", "bits": [{"bit": 12}]})
+    )
+    counts = add_line_release(base, out, "v5")
+    assert counts["flags_20260717.h5"] == {"datasets": 1, "cells": 3}
+    assert counts["flags_20260714.h5"]["datasets"] == 0
+    for day in ("20260714", "20260717"):
+        name = f"flags_{day}.h5"
+        same = (base / name).read_bytes() == (out / name).read_bytes()
+        assert same == (day == "20260714")  # untouched day copied
+    bits = json.loads((out / "flag_bits.json").read_text())
+    assert [b["bit"] for b in bits["bits"]] == [11, 12]
+    man = json.loads((out / "manifest.json").read_text())
+    assert man["version"] == "v5" and man["base"]["version"] == "v4"
+    assert man["files"] == files
+    assert check_line_release(base, out) == {
+        "flags_20260714.h5": 0,
+        "flags_20260717.h5": 3,
+    }
+    with h5py.File(out / "flags_20260717.h5", "r+") as h:
+        h[f"mask/{names['C']}/0"][0, 0] = 1 << 11
+    with pytest.raises(ValueError, match="departs"):
+        check_line_release(base, out)

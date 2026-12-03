@@ -1698,3 +1698,154 @@ def fit_dpss_interleaved_log(P_meas, freqs, nmodes=4, NW=4.0, eps=1e-12):
             P_hat[si, idx_sub[good]] = y_sub[good]
 
     return P1_hat, P6_hat, P1_hat + P6_hat
+
+
+# ------ narrow lines and the signal loss of a mask ------
+
+
+def line_excess(
+    power, flags, freqs_mhz, line, left, right, exclude, fallback=None
+):
+    """
+    Per-row fractional excess of a narrow line over its neighbours.
+
+    ``x = P[:, line] / B - 1``, with ``B`` the linear interpolation in
+    frequency, to the line, between the means of the ``left`` and the
+    ``right`` reference columns. Reference cells with any ``exclude``
+    flag bit set, or non-positive power, are left out; where one side
+    has none left, ``B`` is the other side's mean. The line column is
+    not masked. With ``fallback``, rows where both sides are empty are
+    redone with the ``fallback`` bits in place of ``exclude``.
+
+    Parameters
+    ----------
+    power : np.ndarray, shape (nrow, nchan)
+        Auto power.
+    flags : np.ndarray of uint, shape (nrow, nchan)
+        Flag bitfields of the same cells.
+    freqs_mhz : np.ndarray, shape (nchan,)
+    line : int
+        Column of the line.
+    left, right : sequence of int
+        Reference columns below and above it.
+    exclude, fallback : int
+        Bitmasks of the reference cells to leave out.
+
+    Returns
+    -------
+    x, b : np.ndarray, shape (nrow,)
+        Excess and reference power; NaN where ``P[:, line] <= 0`` or
+        no reference cell is left.
+    ref_var : np.ndarray, shape (nrow,)
+        ``var(B) / B**2`` in units of one channel's radiometer variance
+        ``1 / (dnu tau)``: the weights' squares over the cell counts.
+    """
+    power = np.asarray(power, dtype=float)
+    flags = np.asarray(flags)
+    f = np.asarray(freqs_mhz, dtype=float)
+    fr = np.mean(f[list(right)])
+    w = (fr - f[line]) / (fr - np.mean(f[list(left)]))  # left's weight
+
+    def one(bits):
+        cut = ((flags & bits) != 0) | (power <= 0)
+
+        def side(cols):
+            v = np.where(cut[:, cols], np.nan, power[:, cols])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                return np.nanmean(v, 1), np.isfinite(v).sum(1)
+
+        lo, n_lo = side(list(left))
+        hi, n_hi = side(list(right))
+        both = np.isfinite(lo) & np.isfinite(hi)
+        b = np.where(
+            both, w * lo + (1 - w) * hi, np.where(np.isfinite(lo), lo, hi)
+        )
+        var = np.where(
+            both,
+            w**2 / np.maximum(n_lo, 1) + (1 - w) ** 2 / np.maximum(n_hi, 1),
+            1 / np.maximum(np.where(np.isfinite(lo), n_lo, n_hi), 1),
+        )
+        with np.errstate(invalid="ignore", divide="ignore"):
+            x = power[:, line] / b - 1
+        x[power[:, line] <= 0] = np.nan
+        return x, b, var
+
+    x, b, var = one(exclude)
+    if fallback is not None:
+        x2, b2, var2 = one(fallback)
+        redo = ~np.isfinite(x) & np.isfinite(x2)
+        x = np.where(redo, x2, x)
+        b = np.where(redo, b2, b)
+        var = np.where(redo, var2, var)
+    return x, b, var
+
+
+def trough_signal_loss(
+    keep, masked, bins, freqs_mhz, groups, centres_mhz, fwhms_mhz
+):
+    """
+    Signal loss of a mask on injected unit-depth Gaussian troughs.
+
+    A trough ``-exp(-4 ln2 ((f - centre) / fwhm)**2)`` is averaged
+    over each group of columns in each time bin, every column weighted
+    by its number of kept samples there. A mask changes the weights and
+    so the group values; the trough's shape across a group is what it
+    can bias.
+
+    Parameters
+    ----------
+    keep, masked : np.ndarray of bool, shape (nrow, nchan)
+        Samples kept without and with the mask.
+    bins : np.ndarray of int, shape (nrow,)
+        Time bin of each row.
+    freqs_mhz : np.ndarray, shape (nchan,)
+    groups : sequence of sequence of int
+        Columns averaged together.
+    centres_mhz, fwhms_mhz : sequence of float
+        The troughs: every centre with every width.
+
+    Returns
+    -------
+    dict
+        ``{(centre, fwhm): {"max_bin_change": ..., "max_mean_change":
+        ...}}``, in units of the depth: the largest absolute change of
+        a group value in any bin, and of a group's mean over the bins
+        weighted by its masked counts. Bins where a group keeps no
+        sample are skipped.
+    """
+    keep, masked = np.asarray(keep, bool), np.asarray(masked, bool)
+    f = np.asarray(freqs_mhz, dtype=float)
+    _, inv = np.unique(np.asarray(bins), return_inverse=True)
+    nbin = inv.max() + 1 if inv.size else 0
+
+    def counts(k, cols):
+        return np.array(
+            [np.bincount(inv[k[:, c]], minlength=nbin) for c in cols],
+            dtype=float,
+        )
+
+    n0 = [counts(keep, g) for g in groups]
+    n1 = [counts(masked, g) for g in groups]
+    out = {}
+    for centre in centres_mhz:
+        for fwhm in fwhms_mhz:
+            dmax = dmean = 0.0
+            for g, a, b in zip(groups, n0, n1):
+                p = -np.exp(
+                    -4 * np.log(2) * ((f[list(g)] - centre) / fwhm) ** 2
+                )[:, None]
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    dv = (b * p).sum(0) / b.sum(0) - (a * p).sum(0) / a.sum(0)
+                ok = np.isfinite(dv)
+                if ok.any():
+                    w = b.sum(0)[ok]
+                    dmax = max(dmax, float(np.max(np.abs(dv[ok]))))
+                    dmean = max(
+                        dmean, abs(float(np.sum(w * dv[ok]) / np.sum(w)))
+                    )
+            out[(centre, fwhm)] = {
+                "max_bin_change": dmax,
+                "max_mean_change": dmean,
+            }
+    return out
