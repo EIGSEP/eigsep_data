@@ -151,3 +151,61 @@ class TestFitChannelBounds:
         src = inspect.getsource(rfi.fit_dpss_model_per_time)
         assert "fit_max_chan or nchan" not in src
         assert "fit_min_chan or 0" not in src
+
+
+class TestLineExcess:
+    FREQS = np.arange(10.0)
+    LEFT, RIGHT = [0, 1, 2], [7, 8, 9]
+
+    def _run(self, power, flags=None, **kw):
+        flags = np.zeros(power.shape, np.uint16) if flags is None else flags
+        return rfi.line_excess(
+            power, flags, self.FREQS, 4, self.LEFT, self.RIGHT, 1 << 2, **kw
+        )
+
+    def test_linear_background_and_line(self):
+        power = np.tile(100.0 + 2 * self.FREQS, (3, 1))
+        power[1, 4] *= 1.25
+        x, b, var = self._run(power)
+        np.testing.assert_allclose(b, 108.0)
+        np.testing.assert_allclose(x, [0, 0.25, 0], atol=1e-12)
+        w = 4 / 7  # left's weight, 3 cells a side
+        np.testing.assert_allclose(var, (w**2 + (1 - w) ** 2) / 3)
+
+    def test_excluded_cells_one_side_and_fallback(self):
+        power = np.tile(100.0 + 2 * self.FREQS, (3, 1))
+        flags = np.zeros(power.shape, np.uint16)
+        flags[0, self.LEFT] = 1 << 2  # left side gone: B = right mean
+        flags[1, self.LEFT + self.RIGHT] = 1 << 2  # both gone
+        power[2, 4] = 0  # dead line cell
+        x, b, _ = self._run(power, flags)
+        assert b[0] == 116.0 and np.isnan(b[1]) and np.isnan(x[2])
+        x, b, _ = self._run(power, flags, fallback=1 << 1)
+        assert b[1] == 108.0 and x[1] == 0 and b[0] == 116.0
+
+
+class TestTroughSignalLoss:
+    def test_mask_changes_group_value_by_the_trough_shape(self):
+        freqs = np.array([99.0, 100.0, 101.0, 102.0])
+        keep = np.ones((6, 4), bool)
+        masked = keep.copy()
+        masked[:3, 3] = False  # the first bin loses column 3
+        bins = np.array([0, 0, 0, 1, 1, 1])
+        out = rfi.trough_signal_loss(
+            keep, masked, bins, freqs, [[0, 1, 2, 3]], [100.0], [2.0, 1e6]
+        )
+        p = -np.exp(-4 * np.log(2) * ((freqs - 100.0) / 2.0) ** 2)
+        d = p[:3].mean() - p.mean()
+        np.testing.assert_allclose(out[(100.0, 2.0)]["max_bin_change"], abs(d))
+        np.testing.assert_allclose(
+            out[(100.0, 2.0)]["max_mean_change"],
+            abs(9 * d / 21),  # weights 9 and 12
+        )
+        assert out[(100.0, 1e6)]["max_bin_change"] < 1e-9  # flat trough
+        none = rfi.trough_signal_loss(
+            keep, keep, bins, freqs, [[0, 1], [2, 3]], [100.0], [2.0]
+        )
+        assert none[(100.0, 2.0)] == {
+            "max_bin_change": 0.0,
+            "max_mean_change": 0.0,
+        }

@@ -1,4 +1,4 @@
-"""Identified exclusion reasons, bits 12-15 of the flags mask.
+"""Identified exclusion reasons, bits 11-15 of the flags mask.
 
 Each function ORs one identified reason into the flagger's ``uint16``
 mask on its native (row, channel) axes and leaves bits 0-9 unchanged;
@@ -21,13 +21,18 @@ Bit 15, ``recurring_line``, is an external line at 152.10 MHz
 box-gnd in every state; it is set on that channel of every sky row
 (bit 0 clear) of any input.
 
-Bits 10 and 11 stay free because the RFI prototype lineage gives them
-meanings (retracted, post-DPSS residual) that some consumers keep. A
-consumer that excludes every non-advisory bit, v3's default, excludes
-bits 12-15 without change.
+Bit 11, ``identified_boxair_line``, is box-air's 110.60 MHz line
+(channel 453), set on every sky row of box-air's input in phase C and
+of its ADC mux copy. It is not part of the flagger run:
+:func:`add_line_release` adds it to an existing release (``v4`` ->
+``v5``). Bit 10 stays free because the RFI prototype lineage gives it
+a meaning (retracted) that some consumers keep. A consumer that
+excludes every non-advisory bit, v3's default, excludes bits 11-15
+without change.
 """
 
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +73,23 @@ DEAD_FRACTION = 0.3
 RECURRING_LINE_BIT = 15
 RECURRING_LINES_MHZ = (152.10,)
 LINE_HALFWIDTH_MHZ = 0.12
+IDENTIFIED_LINE_BIT = 11
+IDENTIFIED_LINES_MHZ = (110.60,)
+# box-air's input in phase C and the ADC mux copy of it
+IDENTIFIED_LINE_INPUTS = {"4": ("4", "5")}
+IDENTIFIED_LINE = {
+    "advisory": False,
+    "bit": IDENTIFIED_LINE_BIT,
+    "meaning": (
+        "box-air's 110.60 MHz line (native channel 453): every sky row "
+        "(bit 0 clear) of box-air in phase C, its input 4 and the ADC mux "
+        "copy 5 where present; interference from box-air itself, its "
+        "strength set by the antenna's roll (memo 006)"
+    ),
+    "name": "identified_boxair_line",
+    "rfi": True,
+    "value": 1 << IDENTIFIED_LINE_BIT,
+}
 
 
 def comb_channels(freqs_mhz, halfwidth=COMB_HALFWIDTH_MHZ):
@@ -208,12 +230,7 @@ def add_dead_input(flags, power, states, reference, fraction=DEAD_FRACTION):
     return out
 
 
-def add_recurring_line(flags, freqs_mhz, lines=RECURRING_LINES_MHZ):
-    """Return a copy of ``flags`` with bit 15 on the recurring lines.
-
-    Channels within ``LINE_HALFWIDTH_MHZ`` (half a channel) of a line,
-    on every row without bit 0 (non-sky switch state).
-    """
+def _add_lines(flags, freqs_mhz, lines, bit):
     out = _check(flags, freqs_mhz)
     f = np.asarray(freqs_mhz, dtype=float)
     chans = np.zeros(f.size, dtype=bool)
@@ -221,8 +238,161 @@ def add_recurring_line(flags, freqs_mhz, lines=RECURRING_LINES_MHZ):
         chans |= np.abs(f - line) < LINE_HALFWIDTH_MHZ
     block = out[:, chans]
     sky = (block & np.uint16(1)) == 0
-    block[sky] |= np.uint16(1 << RECURRING_LINE_BIT)
+    block[sky] |= np.uint16(1 << bit)
     out[:, chans] = block
+    return out
+
+
+def add_recurring_line(flags, freqs_mhz, lines=RECURRING_LINES_MHZ):
+    """Return a copy of ``flags`` with bit 15 on the recurring lines.
+
+    Channels within ``LINE_HALFWIDTH_MHZ`` (half a channel) of a line,
+    on every row without bit 0 (non-sky switch state).
+    """
+    return _add_lines(flags, freqs_mhz, lines, RECURRING_LINE_BIT)
+
+
+def add_identified_line(flags, freqs_mhz):
+    """Return a copy of ``flags`` with bit 11 on box-air's line.
+
+    As :func:`add_recurring_line`, for ``IDENTIFIED_LINES_MHZ``; which
+    inputs carry it is :func:`identified_line_inputs`.
+    """
+    return _add_lines(
+        flags, freqs_mhz, IDENTIFIED_LINES_MHZ, IDENTIFIED_LINE_BIT
+    )
+
+
+def identified_line_inputs(record):
+    """Input keys that take bit 11, from a file's flags manifest record.
+
+    Box-air's input and its mux copy where the record resolves box-air
+    by the phase-C rule; empty otherwise.
+    """
+    air = record.get("antennas", {}).get("box-air")
+    if air is None:
+        return ()
+    if air["resolved_inputs"]["air_resolution_rule"] != "phase-c":
+        return ()
+    return IDENTIFIED_LINE_INPUTS.get(air["input_key"], (air["input_key"],))
+
+
+def add_line_release(base_dir, out_dir, version):
+    """Write release ``version`` to ``out_dir``: ``base_dir``'s with bit 11.
+
+    Every base cell is kept; :func:`add_identified_line` runs on the
+    datasets :func:`identified_line_inputs` names, in the base's storage
+    layout, and a day file with none is copied byte for byte. Writes
+    ``flag_bits.json`` (the base's plus bit 11) and ``manifest.json``
+    (the base's file records, the base version and the SHA-256 of its
+    manifest and day files, and of the new day files). Returns
+    ``{day file: {"datasets": n, "cells": n}}`` given the bit.
+    """
+    import h5py
+
+    import eigsep_data
+
+    from .provenance import package_rev, sha256
+
+    base_dir, out_dir = Path(base_dir), Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((base_dir / "manifest.json").read_text())
+    files = manifest["files"]
+    days = sorted(base_dir.glob("flags_*.h5"))
+    counts = {}
+    for src in days:
+        dst = out_dir / src.name
+        c = counts[src.name] = {"datasets": 0, "cells": 0}
+        with h5py.File(src, "r") as h:
+            todo = {
+                f: identified_line_inputs(files[f])
+                for f in h["mask"]
+                if f in files
+            }
+            if not any(todo.values()):
+                shutil.copyfile(src, dst)
+                continue
+            freqs = h["freqs_mhz"][()]
+            with h5py.File(dst, "w") as o:
+                o.create_dataset("freqs_mhz", data=freqs)
+                for f in sorted(h["mask"]):
+                    g = o.create_group(f"mask/{f}")
+                    for k in sorted(h["mask"][f]):
+                        ds = h["mask"][f][k]
+                        m = ds[()]
+                        if k in todo.get(f, ()):
+                            new = add_identified_line(m, freqs)
+                            c["datasets"] += 1
+                            c["cells"] += int((new != m).sum())
+                            m = new
+                        g.create_dataset(
+                            k,
+                            data=m,
+                            chunks=ds.chunks,
+                            compression=ds.compression,
+                            compression_opts=ds.compression_opts,
+                            shuffle=ds.shuffle,
+                        )
+    bits = json.loads((base_dir / "flag_bits.json").read_text())
+    bits["bits"] = sorted(
+        bits["bits"] + [IDENTIFIED_LINE], key=lambda b: b["bit"]
+    )
+    bits["version"] = version
+    (out_dir / "flag_bits.json").write_text(json.dumps(bits, indent=2) + "\n")
+    base = {
+        "version": manifest["version"],
+        "manifest_sha256": sha256(base_dir / "manifest.json"),
+        "files_sha256": {p.name: sha256(p) for p in days},
+    }
+    manifest.update(
+        version=version,
+        base=base,
+        added_bits=[IDENTIFIED_LINE],
+        builder={
+            "function": "eigsep_data.flag_union.add_line_release",
+            **package_rev(eigsep_data),
+        },
+        files_sha256={p.name: sha256(out_dir / p.name) for p in days},
+    )
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=1) + "\n"
+    )
+    return counts
+
+
+def check_line_release(base_dir, out_dir):
+    """Check a :func:`add_line_release` output cell by cell.
+
+    Every cell equals the base's with bit 11 cleared, the base never
+    sets bit 11, and bit 11 sits exactly on the sky rows of the line's
+    channels in the datasets :func:`identified_line_inputs` names.
+    Raises ``ValueError`` on any departure; returns the number of cells
+    with bit 11 per day file.
+    """
+    import h5py
+
+    base_dir, out_dir = Path(base_dir), Path(out_dir)
+    files = json.loads((base_dir / "manifest.json").read_text())["files"]
+    value = np.uint16(1 << IDENTIFIED_LINE_BIT)
+    out = {}
+    for src in sorted(base_dir.glob("flags_*.h5")):
+        n = 0
+        with h5py.File(src, "r") as a, h5py.File(out_dir / src.name) as b:
+            freqs = a["freqs_mhz"][()]
+            ok = np.array_equal(freqs, b["freqs_mhz"][()])
+            ok &= sorted(a["mask"]) == sorted(b["mask"])
+            for f in a["mask"] if ok else ():
+                want = identified_line_inputs(files[f]) if f in files else ()
+                ok &= sorted(a["mask"][f]) == sorted(b["mask"][f])
+                for k in a["mask"][f] if ok else ():
+                    x, y = a["mask"][f][k][()], b["mask"][f][k][()]
+                    expect = add_identified_line(x, freqs) if k in want else x
+                    ok &= y.dtype == x.dtype and not (x & value).any()
+                    ok &= np.array_equal(y, expect)
+                    n += int(((y & value) != 0).sum())
+            if not ok:
+                raise ValueError(f"{out_dir / src.name} departs from its base")
+        out[src.name] = n
     return out
 
 

@@ -217,6 +217,18 @@ and their SHA-256 are recorded per file (`curation_sha256`) and checked by
 
 - bit 15 `recurring_line`: static (152.10 MHz).
 
+## Bit 11 (flags v5)
+
+Bit 11 `identified_boxair_line` is box-air's own 110.60 MHz line (channel
+453), whose strength follows the antenna's roll (memo 006). It is set on
+every sky row of box-air's input in phase C and of its ADC mux copy, by
+`flag_union.add_line_release`, which writes a new release from an
+existing one without rerunning the flagger (`v4` -> `v5`);
+`flag_union.check_line_release` checks the result cell by cell against
+its base. `rfi.line_excess` measures such a line per row against its
+neighbouring channels, and `rfi.trough_signal_loss` prices a channel
+mask on injected Gaussian troughs.
+
 ## Flag meanings
 
 Every nonzero value except the advisory bit 9 alone means that the cell is
@@ -235,6 +247,7 @@ want a conservative mask. Bits can overlap.
 | 7 | `unsupported_background` | no |
 | 8 | `guard` | no |
 | 9 | `high_scatter` (advisory) | no |
+| 11 | `identified_boxair_line` (v5) | yes |
 | 12 | `identified_self_emi` | yes |
 | 13 | `identified_calibration_comb` | yes |
 | 14 | `dead_input` | no |
