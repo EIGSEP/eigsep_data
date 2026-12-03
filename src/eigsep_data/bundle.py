@@ -542,13 +542,20 @@ def load_bundle(
         names = sorted({n for d in gathered.values() for n in d})
         assembled = {}
         for name in names:
+            # Place each file's block at its own rows: the data rows are
+            # in time order, so files whose times overlap interleave and
+            # a file-by-file concatenation would shift the companions.
             parts = []
             for fname, group in rows_meta.groupby("file", sort=False):
                 block = gathered.get(fname, {}).get(name)
                 if block is None:
                     block = _gap(len(group), hi - lo if product.cube else None)
-                parts.append(np.asarray(block))
-            assembled[name] = np.concatenate(parts, axis=0)
+                parts.append((group.index.to_numpy(), np.asarray(block)))
+            dtype = np.result_type(*(b for _i, b in parts))
+            full = np.empty((len(rows_meta),) + parts[0][1].shape[1:], dtype)
+            for rows, block in parts:
+                full[rows] = block
+            assembled[name] = full
         out[kind] = assembled
         prov_products[kind] = {
             "version": version,

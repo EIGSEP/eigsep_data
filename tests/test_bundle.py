@@ -213,6 +213,50 @@ class TestLoadBundle:
         assert "box-gnd" in text and "flags@v2" in text
 
 
+class TestOverlappingFiles:
+    """Files whose times overlap (a duplicate written twice, a bad
+    header clock) interleave once the rows are sorted by time; each
+    companion row must still follow its own data row."""
+
+    def test_flags_follow_their_rows_when_files_interleave(self, tmp_path):
+        data = tmp_path / "data"
+        data.mkdir()
+        names = ["corr_20260715_150041Z.h5", "corr_20260715_150042Z.h5"]
+        for i, name in enumerate(names):
+            write_corr_file(
+                data / name,
+                ntimes=6,
+                keys=("0",),
+                sync_time=1.7843e9 + 0.25 * i,  # interleaves with the other
+                input_to_ant={"0": "box-gnd"},
+                seed=i,
+            )
+        flags = tmp_path / "flags" / "v2"
+        flags.mkdir(parents=True)
+        with h5py.File(flags / "flags_20260715.h5", "w") as h:
+            h.create_dataset(
+                "freqs_mhz", data=np.linspace(0, 250, NCHAN, endpoint=False)
+            )
+            mask = h.create_group("mask")
+            for j, name in enumerate(names):
+                bits = np.zeros((6, NCHAN), dtype=np.uint16)
+                bits[:, 10 + j] = 256
+                mask.create_group(name).create_dataset("0", data=bits)
+        (flags / "manifest.json").write_text(
+            json.dumps({"provenance": {"product": "flags", "version": "v2"}})
+        )
+        index = MetadataIndex(data, cache=False)
+        bundle = index.select().load_bundle(
+            antenna="box-gnd", root=tmp_path, products=["flags@v2"]
+        )
+        first = (bundle.meta.file == names[0]).to_numpy()
+        assert 0 < first.sum() < len(first)
+        assert not (first[:6].all() or (~first[:6]).all())  # interleaved
+        assert (bundle.flags[first, 10] == 256).all()
+        assert (bundle.flags[~first, 11] == 256).all()
+        assert (bundle.flags[first, 11] == 0).all()
+
+
 class TestAntennaMovesBetweenInputs:
     """box-gnd is input 0 on 2026-07-17 and input 2 on 07-13 in the real
     campaign. The bundle must follow it, which a hardcoded key tuple
