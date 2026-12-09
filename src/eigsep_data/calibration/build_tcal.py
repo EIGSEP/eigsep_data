@@ -255,10 +255,13 @@ def contaminated(v, freqs, rej):
     return dropped, v[~drop].reset_index(drop=True)
 
 
-def s11_on_channels(s11_dir, switch_path, osl_path, freqs_mhz, cfg):
+def s11_on_channels(
+    s11_dir, switch_path, osl_path, freqs_mhz, cfg, correct=None
+):
     from eigsep_cal import S11
 
-    s = S11(s11_dir).calibrate(switch_path, osl_path)
+    kw = {} if correct is None else {"correct": correct}
+    s = S11(s11_dir).calibrate(switch_path, osl_path, **kw)
     fs = s.freqs / 1e6
     split = to_unix_time(cfg["s11_epoch_split_utc"])
     span = [to_unix_time(x) for x in cfg["span_utc"]]
@@ -485,7 +488,14 @@ def check_config(cfg):
             raise SystemExit("t_ns.per_integration needs dwell_s")
 
 
-def main(argv=None):
+def main(argv=None, correct=None, corrections=None, osldata=None):
+    """The command. From Python, ``correct`` is passed to every
+    ``S11.calibrate`` (``eigsep_cal``'s reading-correction hook) and
+    ``osldata`` replaces the packaged internal-OSL file; ``corrections``,
+    required with ``correct``, says what the hook applies and is written
+    verbatim as top-level keys of the manifest."""
+    if correct is not None and not corrections:
+        raise ValueError("a correct hook needs corrections to record")
     import eigsep_cal.s11
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -507,7 +517,8 @@ def main(argv=None):
     check_config(cfg)
     out_dir.mkdir(parents=True, exist_ok=True)
     switch = root / cfg["switch_sparams"]
-    osl = eigsep_cal.s11.PACKAGED_FILES[cfg["osl_year"]]["osldata"]
+    packaged = eigsep_cal.s11.PACKAGED_FILES[cfg["osl_year"]]["osldata"]
+    osl = osldata or packaged
     windows = pd.DataFrame(
         [json.loads(x) for x in open(root / cfg["cal_windows"])]
     )
@@ -518,7 +529,7 @@ def main(argv=None):
     non, freqs_n, non_log = visits(index, "RFNON", windows, cfg)
     assert np.array_equal(freqs, freqs_n)
     s11, s11_log, vna_mhz = s11_on_channels(
-        root / "data" / "s11", switch, osl, freqs, cfg
+        root / "data" / "s11", switch, osl, freqs, cfg, correct
     )
     therm_t, therm_k, therm_log = thermistor(index, cfg)
 
@@ -719,7 +730,11 @@ def main(argv=None):
                 "sha256": sha256(switch),
             },
             "internal_osl": {
-                "path": "eigsep_cal package data/" + Path(osl).name,
+                "path": (
+                    str(osldata)
+                    if osldata
+                    else "eigsep_cal package data/" + Path(osl).name
+                ),
                 "sha256": sha256(osl),
             },
             "s11_manifest_sha256": sha256(
@@ -738,6 +753,7 @@ def main(argv=None):
             "thermistor": therm_log,
         },
     }
+    manifest.update(corrections or {})
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n"
     )
