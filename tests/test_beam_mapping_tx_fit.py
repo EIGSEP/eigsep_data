@@ -81,3 +81,36 @@ def test_axle_tilt_correction_adds_to_the_model_tilt_and_five_params_mean_no_til
     np.testing.assert_allclose(tilted.rotations(data.az_deg, data.el_deg, np.r_[five, 1.0]),
                                base.rotations(data.az_deg, data.el_deg, np.r_[five, 3.5]), atol=1e-12)
     assert len(bm.PARAM_NAMES) == 6 and bm.PARAM_NAMES[5] == 'axle_tilt_delta_deg'
+
+
+
+def test_scalar_tilt_rotations_are_unchanged():
+    data, p = small_data(), np.array([1.0, 0.5, -0.4, 0.3, -0.2, 0.7])
+    model = bm.TxGeometryModel(PSI, [0, 0, 91.0], [7, 3, 0],
+                               az_offset_deg=16.0, axle_tilt_deg=5.9)
+    # the expression before per-sample tilts
+    R = bm.mount_rotation(data.az_deg + 16.0 + p[1], data.el_deg + p[2], PSI)
+    a = np.deg2rad(5.9 + p[5])
+    ry = np.array([[np.cos(a), 0.0, np.sin(a)], [0.0, 1.0, 0.0],
+                   [-np.sin(a), 0.0, np.cos(a)]])
+    axle = bm.mount_rotation(0.0, 0.0, PSI)
+    np.testing.assert_array_equal(
+        model.rotations(data.az_deg, data.el_deg, p), axle @ ry @ axle.T @ R)
+
+
+def test_per_sample_tilt_and_el_offset():
+    data, p = small_data(), np.array([1.0, 0.5, -0.4, 0.3, -0.2, 0.7])
+    rng = np.random.default_rng(1)
+    tilt, del_ = rng.normal(5.9, 0.9, 50), rng.normal(0, 0.5, 50)
+    model = bm.TxGeometryModel(PSI, [0, 0, 91.0], [7, 3, 0],
+                               axle_tilt_deg=tilt, el_offset_deg=del_)
+    R = model.rotations(data.az_deg, data.el_deg, p)
+    for i in (0, 17, 49):
+        one = bm.TxGeometryModel(PSI, [0, 0, 91.0], [7, 3, 0],
+                                 axle_tilt_deg=tilt[i])
+        np.testing.assert_allclose(R[i], one.rotations(
+            data.az_deg[i:i + 1], data.el_deg[i:i + 1] + del_[i], p)[0],
+            rtol=0, atol=1e-15)
+    idx = np.arange(5, 40, 3)          # frame() takes its samples' values
+    np.testing.assert_array_equal(model.frame(data, p, idx)[2],
+                                  model.frame(data, p)[2][:, idx])
