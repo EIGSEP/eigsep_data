@@ -48,9 +48,23 @@ from ..provenance import sha256
 from ._common import code_provenance, config_record, load_config
 
 
-def main(argv=None):
+def bench_s11(s11_dir, cfg, correct=None, osldata=None):
+    """The bench sweeps, calibrated (``eigsep_cal.S11``); ``correct`` and
+    ``osldata`` are passed to ``S11.calibrate`` only when given."""
     from eigsep_cal import S11
 
+    kw = {} if osldata is None else {"osldata": osldata}
+    kw.update({} if correct is None else {"correct": correct})
+    s11 = S11(str(s11_dir), year=cfg["s11_year"], pattern=cfg["s11_pattern"])
+    return s11.calibrate(**kw)
+
+
+def main(argv=None, correct=None, corrections=None, osldata=None):
+    """The command. From Python, ``correct`` and ``osldata`` go to the
+    bench S11's calibration (:func:`bench_s11`); ``corrections``, required
+    with ``correct``, is written verbatim into the manifest's provenance."""
+    if correct is not None and not corrections:
+        raise ValueError("a correct hook needs corrections to record")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("version", help="product version to write, e.g. v0001")
     ap.add_argument(
@@ -97,8 +111,7 @@ def main(argv=None):
 
     # every stream: the thermistor resistances are not among the index's curated fields
     index = MetadataIndex(str(run_dir), cache=False, streams="all")
-    s11 = S11(str(s11_dir), year=cfg["s11_year"], pattern=cfg["s11_pattern"])
-    s11.calibrate()
+    s11 = bench_s11(s11_dir, cfg, correct, osldata)
     load_paths, sparams_path = None, None
     if "load_paths" in cfg:
         lp = cfg["load_paths"]
@@ -159,6 +172,11 @@ def main(argv=None):
             "digest_of_sha256s": s11_digest.hexdigest(),
             "sha256": s11_sums,
         }
+    if osldata is not None:
+        extra_inputs["internal_osl"] = {
+            "path": str(osldata),
+            "sha256": sha256(osldata),
+        }
     if sparams_path is not None:
         extra_inputs["switch_sparams"] = {
             "path": cfg["load_paths"]["switch_sparams"],
@@ -201,6 +219,7 @@ def main(argv=None):
         },
         "code": code_provenance(),
         "model": model,
+        **(corrections or {}),
     }
     d = noise_source.write(
         out_root,
