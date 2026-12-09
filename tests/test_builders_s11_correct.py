@@ -45,6 +45,9 @@ class FakeS11:
 def fake_eigsep_cal(monkeypatch):
     monkeypatch.setitem(sys.modules, "eigsep_cal", types.ModuleType("x"))
     monkeypatch.setattr(sys.modules["eigsep_cal"], "S11", FakeS11, False)
+    s11 = types.ModuleType("eigsep_cal.s11")
+    s11.PACKAGED_FILES = {2026: {"switchpaths": "sw"}}
+    monkeypatch.setitem(sys.modules, "eigsep_cal.s11", s11)
 
 
 def test_tcal_s11_without_a_hook_is_unchanged_and_with_one_corrected():
@@ -64,7 +67,7 @@ def test_bench_s11_passes_only_the_options_given():
 
     assert bns.bench_s11("d", CFG).kw == {}
     got = bns.bench_s11("d", CFG, hook, "osl.npz").kw
-    assert got == {"correct": hook, "osldata": "osl.npz"}
+    assert got == {"correct": hook, "osldata": "osl.npz", "switchpaths": "sw"}
 
 
 @pytest.mark.parametrize("main", [bt.main, bns.main])
