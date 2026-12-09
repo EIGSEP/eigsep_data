@@ -114,3 +114,29 @@ def test_per_sample_tilt_and_el_offset():
     idx = np.arange(5, 40, 3)          # frame() takes its samples' values
     np.testing.assert_array_equal(model.frame(data, p, idx)[2],
                                   model.frame(data, p)[2][:, idx])
+
+
+def joint_fit_problem():
+    data = small_data()
+    fields = dipole_fields(nfreq=4)
+    fields = fields * (1 + 0.1 * np.arange(4))[:, None, None]
+    freqs = np.linspace(data.freqs_mhz[0] - 1, data.freqs_mhz[-1] + 1, 4)
+    lmax, sh, _ = bm.select_lmax(fields, candidates=(2, 4))
+    basis = bm.pca_basis(freqs, fields)
+    c0 = bm.initial_coefficients(basis, sh)
+    model = bm.TxGeometryModel(PSI, [0, 0, 91.0], [7, 3, 0])
+    params = np.array([1.0, 0.5, -0.4, 0.3, -0.2])
+    return bm.JointBeamFit(data, model, params, lmax, basis, c0), data
+
+
+def test_fit_tolerances_default_unchanged_and_tighter_converges_further():
+    jf, data = joint_fit_problem()
+    train = np.ones(len(data.t), bool)
+    kwargs = dict(penalty=1e-3, maxiter=500, check_gradients=False)
+    _, _, _, default = jf.fit(train, **kwargs)
+    _, _, _, explicit = jf.fit(train, gtol=1e-6, ftol=1e-9, **kwargs)
+    assert default['loss'] == explicit['loss']                  # the defaults
+    assert default['iterations'] == explicit['iterations']
+    _, _, _, tight = jf.fit(train, gtol=1e-10, ftol=1e-15, **kwargs)
+    assert tight['loss'] <= default['loss']
+    assert tight['gradient_max'] <= default['gradient_max']

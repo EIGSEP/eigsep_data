@@ -357,7 +357,7 @@ class JointBeamFit:
         return np.abs(q) ** 2
 
     def fit(self, train, penalty, initial=None, initial_gain=None, maxiter=3000,
-            check_gradients=True):
+            check_gradients=True, gtol=None, ftol=None):
         """Fit on the samples in ``train`` with prior weight ``penalty``.
 
         The loss is the mean over fitting teeth of the weighted squared residual
@@ -366,6 +366,8 @@ class JointBeamFit:
         ``(coeff, gain, prediction, info)``: the coefficients, a gain for every
         tooth (conditional least squares for teeth outside ``fit_channels``), the
         (nteeth, n) prediction on all samples, and optimizer diagnostics.
+        ``gtol`` and ``ftol`` override L-BFGS-B's stopping tolerances (defaults
+        1e-6 and 1e-9); tighten them to converge further.
         """
         import jax
         import jax.numpy as jnp
@@ -425,9 +427,14 @@ class JointBeamFit:
                     if not np.isclose(fd, analytic, rtol=1e-3, atol=1e-7):
                         raise RuntimeError(f'gradient check failed for {block}: {fd} vs {analytic}')
                     checks.append(dict(block=block, finite_difference=fd, autodiff=analytic))
+            options = dict(maxiter=maxiter, ftol=1e-9, gtol=1e-6, maxcor=30, maxls=40)
+            if gtol is not None:
+                options['gtol'] = gtol
+            if ftol is not None:
+                options['ftol'] = ftol
             opt = minimize(scipy_objective, x0, jac=True, method='L-BFGS-B',
                            bounds=[(None, None)] * (2 * n) + [(-25.0, 25.0)] * len(usef),
-                           options=dict(maxiter=maxiter, ftol=1e-9, gtol=1e-6, maxcor=30, maxls=40))
+                           options=options)
         coeff = (opt.x[:n] + 1j * opt.x[n:2 * n]).reshape(shape)
         power = self.power(coeff)
         gain = tooth_gains(power, d.data, d.good, train)                      # conditional, all teeth
