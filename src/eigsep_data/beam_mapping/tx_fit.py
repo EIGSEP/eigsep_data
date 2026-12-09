@@ -88,6 +88,15 @@ def _ry(angle_deg):
     return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
 
 
+def _ry_stack(angle_deg):
+    """``_ry`` for an (n,) array of angles: (n, 3, 3)."""
+    a = np.deg2rad(np.asarray(angle_deg, float))
+    c, s = np.cos(a), np.sin(a)
+    z, o = np.zeros_like(a), np.ones_like(a)
+    return np.stack([np.stack([c, z, s], -1), np.stack([z, o, z], -1),
+                     np.stack([-s, z, c], -1)], -2)
+
+
 @dataclass
 class ToothData:
     """Background-subtracted tooth signals on a common set of samples.
@@ -143,6 +152,13 @@ class TxGeometryModel:
     rotation about the horizontal axis 90 deg ccw of ``psi``; positive lowers the
     ``psi`` end. The mount is then ``Rz(psi) Ry(tilt) Rx(el) Rz(az)``. The six
     corrections in :data:`PARAM_NAMES` are applied on top by every method.
+
+    Per-sample pointing: ``axle_tilt_deg`` may be an (n,) array, one tilt
+    per sample (e.g. the IMU's per row), and ``el_offset_deg`` an optional
+    (n,) array added to the elevation. Both are aligned with the samples of
+    the :class:`ToothData` the model is used with; :meth:`frame` takes them
+    at its ``indices``, and :meth:`rotations` at ``indices`` (default: all,
+    so ``az_deg`` must then be every sample).
     """
 
     psi_deg: float
@@ -151,26 +167,34 @@ class TxGeometryModel:
     alpha0_deg: float = 0.0
     az_offset_deg: float = 0.0
     axle_tilt_deg: float = 0.0
+    el_offset_deg: np.ndarray = None
 
     def transmitter(self, params):
         p = _corrections(params)
         tx = np.asarray(self.transmitter_enu, float) + np.array([p[3], p[4], 0.0])
         return TransmitterGeometry(heading_between(self.antenna_enu, tx), self.alpha0_deg + p[0])
 
-    def rotations(self, az_deg, el_deg, params):
+    def rotations(self, az_deg, el_deg, params, indices=None):
         p = _corrections(params)
-        R = mount_rotation(np.asarray(az_deg) + self.az_offset_deg + p[1], np.asarray(el_deg) + p[2],
-                           self.psi_deg)
+        idx = slice(None) if indices is None else indices
+        el = np.asarray(el_deg) + p[2]
+        if self.el_offset_deg is not None:
+            el = el + np.asarray(self.el_offset_deg, float)[idx]
+        az = np.asarray(az_deg) + self.az_offset_deg + p[1]
+        R = mount_rotation(az, el, self.psi_deg)
+        axle = mount_rotation(0.0, 0.0, self.psi_deg)        # Rz(psi)
+        if np.ndim(self.axle_tilt_deg):              # one tilt per sample
+            tilt = np.asarray(self.axle_tilt_deg, float)[idx] + p[5]
+            return axle @ _ry_stack(tilt) @ axle.T @ R
         tilt = self.axle_tilt_deg + p[5]
         if tilt == 0.0:
             return R
-        axle = mount_rotation(0.0, 0.0, self.psi_deg)        # Rz(psi)
         return axle @ _ry(tilt) @ axle.T @ R
 
     def frame(self, data, params, indices=None):
         """Transmitter (theta, phi) and both arms' fields ``e`` (2, n, 3) in the body frame."""
         idx = slice(None) if indices is None else indices
-        R = self.rotations(data.az_deg[idx], data.el_deg[idx], params)
+        R = self.rotations(data.az_deg[idx], data.el_deg[idx], params, idx)
         theta, phi, _, e = transmitter_frame(R, self.transmitter(params), None)
         return theta, phi, e
 
