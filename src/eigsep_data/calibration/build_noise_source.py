@@ -50,10 +50,17 @@ from ._common import code_provenance, config_record, load_config
 
 def bench_s11(s11_dir, cfg, correct=None, osldata=None):
     """The bench sweeps, calibrated (``eigsep_cal.S11``); ``correct`` and
-    ``osldata`` are passed to ``S11.calibrate`` only when given."""
+    ``osldata`` are passed to ``S11.calibrate`` only when given, the
+    latter with the packaged switch paths (eigsep_cal takes both or
+    neither)."""
     from eigsep_cal import S11
 
-    kw = {} if osldata is None else {"osldata": osldata}
+    kw = {}
+    if osldata is not None:
+        from eigsep_cal.s11 import PACKAGED_FILES
+
+        sw = PACKAGED_FILES[cfg["s11_year"]]["switchpaths"]
+        kw = {"switchpaths": sw, "osldata": osldata}
     kw.update({} if correct is None else {"correct": correct})
     s11 = S11(str(s11_dir), year=cfg["s11_year"], pattern=cfg["s11_pattern"])
     return s11.calibrate(**kw)
