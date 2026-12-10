@@ -25,10 +25,11 @@ Bit 11, ``identified_boxair_line``, is box-air's 110.60 MHz line
 (channel 453), set on every sky row of box-air's input in phase C and
 of its ADC mux copy. It is not part of the flagger run:
 :func:`add_line_release` adds it to an existing release (``v4`` ->
-``v5``). Bit 10 stays free because the RFI prototype lineage gives it
-a meaning (retracted) that some consumers keep. A consumer that
-excludes every non-advisory bit, v3's default, excludes bits 11-15
-without change.
+``v5``), and on the same rows the Panda's 149.90 MHz line (channel
+614) while the Panda is on (``v5`` -> ``v6``). Bit 10 stays free
+because the RFI prototype lineage gives it a meaning (retracted) that
+some consumers keep. A consumer that excludes every non-advisory bit,
+v3's default, excludes bits 11-15 without change.
 """
 
 import json
@@ -90,6 +91,13 @@ IDENTIFIED_LINE = {
     "rfi": True,
     "value": 1 << IDENTIFIED_LINE_BIT,
 }
+PANDA_LINES_MHZ = (149.90,)
+PANDA_LINE = dict(
+    IDENTIFIED_LINE,
+    meaning=IDENTIFIED_LINE["meaning"]
+    + "; and the Panda's 149.90 MHz line (channel 614) on the same rows "
+    "while the Panda is on (memo 007)",
+)
 
 
 def comb_channels(freqs_mhz, halfwidth=COMB_HALFWIDTH_MHZ):
@@ -230,12 +238,14 @@ def add_dead_input(flags, power, states, reference, fraction=DEAD_FRACTION):
     return out
 
 
+def _line_channels(freqs_mhz, lines):
+    f = np.asarray(freqs_mhz, dtype=float)
+    return np.abs(f[:, None] - np.asarray(lines)).min(1) < LINE_HALFWIDTH_MHZ
+
+
 def _add_lines(flags, freqs_mhz, lines, bit):
     out = _check(flags, freqs_mhz)
-    f = np.asarray(freqs_mhz, dtype=float)
-    chans = np.zeros(f.size, dtype=bool)
-    for line in lines:
-        chans |= np.abs(f - line) < LINE_HALFWIDTH_MHZ
+    chans = _line_channels(freqs_mhz, lines)
     block = out[:, chans]
     sky = (block & np.uint16(1)) == 0
     block[sky] |= np.uint16(1 << bit)
@@ -252,15 +262,19 @@ def add_recurring_line(flags, freqs_mhz, lines=RECURRING_LINES_MHZ):
     return _add_lines(flags, freqs_mhz, lines, RECURRING_LINE_BIT)
 
 
-def add_identified_line(flags, freqs_mhz):
-    """Return a copy of ``flags`` with bit 11 on box-air's line.
+def add_identified_line(flags, freqs_mhz, lines=IDENTIFIED_LINES_MHZ):
+    """Return a copy of ``flags`` with bit 11 on box-air's ``lines``.
 
-    As :func:`add_recurring_line`, for ``IDENTIFIED_LINES_MHZ``; which
-    inputs carry it is :func:`identified_line_inputs`.
+    As :func:`add_recurring_line`; which inputs carry it is
+    :func:`identified_line_inputs`.
     """
-    return _add_lines(
-        flags, freqs_mhz, IDENTIFIED_LINES_MHZ, IDENTIFIED_LINE_BIT
-    )
+    return _add_lines(flags, freqs_mhz, lines, IDENTIFIED_LINE_BIT)
+
+
+def _release_mask(m, freqs, lines, skip):
+    new = add_identified_line(m, freqs, lines)
+    new[skip] = m[skip]
+    return new
 
 
 def identified_line_inputs(record):
@@ -277,13 +291,22 @@ def identified_line_inputs(record):
     return IDENTIFIED_LINE_INPUTS.get(air["input_key"], (air["input_key"],))
 
 
-def add_line_release(base_dir, out_dir, version):
+def add_line_release(
+    base_dir,
+    out_dir,
+    version,
+    lines=IDENTIFIED_LINES_MHZ,
+    record=IDENTIFIED_LINE,
+    skip_rows=None,
+):
     """Write release ``version`` to ``out_dir``: ``base_dir``'s with bit 11.
 
-    Every base cell is kept; :func:`add_identified_line` runs on the
-    datasets :func:`identified_line_inputs` names, in the base's storage
-    layout, and a day file with none is copied byte for byte. Writes
-    ``flag_bits.json`` (the base's plus bit 11) and ``manifest.json``
+    Every base cell is kept; :func:`add_identified_line` adds ``lines``
+    on the datasets :func:`identified_line_inputs` names, except on the
+    native rows ``skip_rows[file]``, in the base's storage layout, and a
+    day file with none is copied byte for byte. Writes
+    ``flag_bits.json`` (the base's, bit 11 as ``record``) and
+    ``manifest.json``
     (the base's file records, the base version and the SHA-256 of its
     manifest and day files, and of the new day files). Returns
     ``{day file: {"datasets": n, "cells": n}}`` given the bit.
@@ -295,6 +318,7 @@ def add_line_release(base_dir, out_dir, version):
     from .provenance import package_rev, sha256
 
     base_dir, out_dir = Path(base_dir), Path(out_dir)
+    skip_rows = skip_rows or {}
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((base_dir / "manifest.json").read_text())
     files = manifest["files"]
@@ -321,7 +345,8 @@ def add_line_release(base_dir, out_dir, version):
                         ds = h["mask"][f][k]
                         m = ds[()]
                         if k in todo.get(f, ()):
-                            new = add_identified_line(m, freqs)
+                            skip = skip_rows.get(f, [])
+                            new = _release_mask(m, freqs, lines, skip)
                             c["datasets"] += 1
                             c["cells"] += int((new != m).sum())
                             m = new
@@ -335,7 +360,8 @@ def add_line_release(base_dir, out_dir, version):
                         )
     bits = json.loads((base_dir / "flag_bits.json").read_text())
     bits["bits"] = sorted(
-        bits["bits"] + [IDENTIFIED_LINE], key=lambda b: b["bit"]
+        [b for b in bits["bits"] if b["bit"] != record["bit"]] + [record],
+        key=lambda b: b["bit"],
     )
     bits["version"] = version
     (out_dir / "flag_bits.json").write_text(json.dumps(bits, indent=2) + "\n")
@@ -347,7 +373,7 @@ def add_line_release(base_dir, out_dir, version):
     manifest.update(
         version=version,
         base=base,
-        added_bits=[IDENTIFIED_LINE],
+        added_bits=[record],
         builder={
             "function": "eigsep_data.flag_union.add_line_release",
             **package_rev(eigsep_data),
@@ -360,25 +386,30 @@ def add_line_release(base_dir, out_dir, version):
     return counts
 
 
-def check_line_release(base_dir, out_dir):
+def check_line_release(
+    base_dir, out_dir, lines=IDENTIFIED_LINES_MHZ, skip_rows=None
+):
     """Check a :func:`add_line_release` output cell by cell.
 
-    Every cell equals the base's with bit 11 cleared, the base never
-    sets bit 11, and bit 11 sits exactly on the sky rows of the line's
-    channels in the datasets :func:`identified_line_inputs` names.
-    Raises ``ValueError`` on any departure; returns the number of cells
-    with bit 11 per day file.
+    Every cell equals the base's with the added bit 11 cleared, the base
+    never sets bit 11 on ``lines``' channels, and the added bit sits
+    exactly on the sky rows of those channels, less ``skip_rows``, in
+    the datasets :func:`identified_line_inputs` names. Raises
+    ``ValueError`` on any departure; returns the number of cells added
+    per day file.
     """
     import h5py
 
     base_dir, out_dir = Path(base_dir), Path(out_dir)
     files = json.loads((base_dir / "manifest.json").read_text())["files"]
     value = np.uint16(1 << IDENTIFIED_LINE_BIT)
+    skip_rows = skip_rows or {}
     out = {}
     for src in sorted(base_dir.glob("flags_*.h5")):
         n = 0
         with h5py.File(src, "r") as a, h5py.File(out_dir / src.name) as b:
             freqs = a["freqs_mhz"][()]
+            chans = _line_channels(freqs, lines)
             ok = np.array_equal(freqs, b["freqs_mhz"][()])
             ok &= sorted(a["mask"]) == sorted(b["mask"])
             for f in a["mask"] if ok else ():
@@ -386,10 +417,14 @@ def check_line_release(base_dir, out_dir):
                 ok &= sorted(a["mask"][f]) == sorted(b["mask"][f])
                 for k in a["mask"][f] if ok else ():
                     x, y = a["mask"][f][k][()], b["mask"][f][k][()]
-                    expect = add_identified_line(x, freqs) if k in want else x
-                    ok &= y.dtype == x.dtype and not (x & value).any()
+                    expect = x
+                    if k in want:
+                        skip = skip_rows.get(f, [])
+                        expect = _release_mask(x, freqs, lines, skip)
+                    ok &= y.dtype == x.dtype
+                    ok &= not (x[:, chans] & value).any()
                     ok &= np.array_equal(y, expect)
-                    n += int(((y & value) != 0).sum())
+                    n += int((y != x).sum())
             if not ok:
                 raise ValueError(f"{out_dir / src.name} departs from its base")
         out[src.name] = n

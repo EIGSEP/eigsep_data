@@ -238,11 +238,16 @@ def test_identified_line_inputs_follow_the_phase_c_rule():
 def test_line_release_adds_bit_11_and_keeps_the_rest(tmp_path):
     import h5py
 
-    from eigsep_data.flag_union import add_line_release, check_line_release
+    from eigsep_data.flag_union import (
+        PANDA_LINE,
+        PANDA_LINES_MHZ,
+        add_line_release,
+        check_line_release,
+    )
 
     base, out = tmp_path / "v4", tmp_path / "v5"
     base.mkdir()
-    freqs = np.arange(450, 456) * 250 / 1024
+    freqs = np.r_[450:456, 613:616] * 250 / 1024
     flags = np.zeros((4, freqs.size), np.uint16)
     flags[1] = 1
     flags[0, 2] = 1 << 2
@@ -275,6 +280,18 @@ def test_line_release_adds_bit_11_and_keeps_the_rest(tmp_path):
         "flags_20260714.h5": 0,
         "flags_20260717.h5": 3,
     }
+    # the Panda's line on top, less row 3 (Panda off): rows 0 and 2
+    v6, skip = tmp_path / "v6", {names["C"]: [3]}
+    counts = add_line_release(
+        out, v6, "v6", PANDA_LINES_MHZ, PANDA_LINE, skip
+    )
+    assert counts["flags_20260717.h5"] == {"datasets": 1, "cells": 2}
+    bits = json.loads((v6 / "flag_bits.json").read_text())["bits"]
+    assert bits[0] == PANDA_LINE and len(bits) == 2
+    added = {"flags_20260714.h5": 0, "flags_20260717.h5": 2}
+    assert check_line_release(out, v6, PANDA_LINES_MHZ, skip) == added
+    with pytest.raises(ValueError, match="departs"):
+        check_line_release(out, v6, PANDA_LINES_MHZ)
     with h5py.File(out / "flags_20260717.h5", "r+") as h:
         h[f"mask/{names['C']}/0"][0, 0] = 1 << 11
     with pytest.raises(ValueError, match="departs"):
