@@ -29,6 +29,10 @@ reference plane P:
   reader evaluates ``T_NS`` per integration from the measured
   temperatures instead of applying ``t_ns_k`` to every one. The build
   stops if a kept visit has no reading in its dwell.
+- The config's ``s11_corrections`` (from v0006) removes the R60 VNA's
+  conjugate term and 46.875 MHz step from every S11 reading
+  (:mod:`~eigsep_data.calibration.r60`) and writes the internal OSL it used
+  beside the product, ``internal_osl.npz``.
 
 The campaign's choices (span, switched input, flag product, visit
 rejection, interpolation limits, the noise source) are the version's
@@ -59,6 +63,7 @@ from ..paths import get_campaign_root
 from ..products.base import derived_dir
 from ..provenance import sha256
 from ..units import celsius_to_kelvin
+from . import r60
 from ._common import code_provenance, config_record, load_config
 
 
@@ -517,6 +522,16 @@ def main(argv=None, correct=None, corrections=None, osldata=None):
     check_config(cfg)
     out_dir.mkdir(parents=True, exist_ok=True)
     switch = root / cfg["switch_sparams"]
+    if correct is None and "s11_corrections" in cfg:
+        r = r60.builder_options(
+            cfg["s11_corrections"],
+            root / "data" / "s11",
+            lambda rel: root / rel,
+            proot,
+            out_dir / "internal_osl.npz",
+        )
+        correct, osldata = r["correct"], r["osldata"]
+        corrections = r["corrections"]
     packaged = eigsep_cal.s11.PACKAGED_FILES[cfg["osl_year"]]["osldata"]
     osl = osldata or packaged
     windows = pd.DataFrame(
@@ -731,7 +746,7 @@ def main(argv=None, correct=None, corrections=None, osldata=None):
             },
             "internal_osl": {
                 "path": (
-                    str(osldata)
+                    config_record(osldata, proot)["path"]
                     if osldata
                     else "eigsep_cal package data/" + Path(osl).name
                 ),
