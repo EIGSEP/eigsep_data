@@ -28,7 +28,9 @@ Optional config entries (absent in v0001, whose behaviour is the default;
   ``choices.report_bands_mhz``: fixed masked bands, the line detector's
   lower edge and the validation's bands (from v0003);
 - ``choices.realistic``: ``{"window_channels": n}`` writes the realistic
-  per-channel error ``excess_sigma_k`` (from v0003).
+  per-channel error ``excess_sigma_k`` (from v0003);
+- ``s11_corrections``: as ``build_tcal``'s, on the bench sweeps (from
+  v0003).
 """
 
 import argparse
@@ -45,6 +47,7 @@ from ..noise_source_bench import BenchSetup, measure
 from ..paths import get_campaign_root
 from ..products import noise_source
 from ..provenance import sha256
+from . import r60
 from ._common import code_provenance, config_record, load_config
 
 
@@ -118,6 +121,18 @@ def main(argv=None, correct=None, corrections=None, osldata=None):
 
     # every stream: the thermistor resistances are not among the index's curated fields
     index = MetadataIndex(str(run_dir), cache=False, streams="all")
+    if correct is None and "s11_corrections" in cfg:
+        r = r60.builder_options(
+            cfg["s11_corrections"],
+            s11_dir,
+            find,
+            out_root,
+            cfg_path.parent / "internal_osl.npz",
+            year=cfg["s11_year"],
+            pattern=cfg["s11_pattern"],
+        )
+        correct, osldata = r["correct"], r["osldata"]
+        corrections = r["corrections"]
     s11 = bench_s11(s11_dir, cfg, correct, osldata)
     load_paths, sparams_path = None, None
     if "load_paths" in cfg:
@@ -180,10 +195,7 @@ def main(argv=None, correct=None, corrections=None, osldata=None):
             "sha256": s11_sums,
         }
     if osldata is not None:
-        extra_inputs["internal_osl"] = {
-            "path": str(osldata),
-            "sha256": sha256(osldata),
-        }
+        extra_inputs["internal_osl"] = config_record(osldata, out_root)
     if sparams_path is not None:
         extra_inputs["switch_sparams"] = {
             "path": cfg["load_paths"]["switch_sparams"],
