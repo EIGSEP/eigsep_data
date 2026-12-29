@@ -25,11 +25,11 @@ Bit 11, ``identified_boxair_line``, is box-air's 110.60 MHz line
 (channel 453), set on every sky row of box-air's input in phase C and
 of its ADC mux copy. It is not part of the flagger run:
 :func:`add_line_release` adds it to an existing release (``v4`` ->
-``v5``), and on the same rows the Panda's 149.90 MHz line (channel
-614) while the Panda is on (``v5`` -> ``v6``). Bit 10 stays free
-because the RFI prototype lineage gives it a meaning (retracted) that
-some consumers keep. A consumer that excludes every non-advisory bit,
-v3's default, excludes bits 11-15 without change.
+``v5``) and can add the Panda's 149.90 MHz line (channel 614) on the
+same rows while the Panda is on. Nothing here sets bit 10: the RFI
+prototype lineage gives it a meaning (retracted) that some consumers
+keep. A consumer that excludes every non-advisory bit, v3's default,
+excludes bits 11-15 without change.
 """
 
 import json
